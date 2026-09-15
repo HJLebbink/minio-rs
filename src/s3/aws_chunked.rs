@@ -1106,48 +1106,98 @@ mod tests {
         assert_eq!(output, original);
     }
 
+    /// Chunk sizes the length invariants are checked at: a small one that makes
+    /// the boundary cases cheap to enumerate, and the size the client actually
+    /// sends, whose hex length differs and so exercises a different declared
+    /// length.
+    const LENGTH_TEST_CHUNK_SIZES: [usize; 2] = [4096, DEFAULT_CHUNK_SIZE];
+
+    /// Body lengths that divide evenly into `chunk`, leave a remainder, fall
+    /// short of one chunk, and land exactly on a boundary.
+    fn length_test_bodies(chunk: usize) -> [usize; 8] {
+        [0, 1, 100, chunk - 1, chunk, chunk + 1, 3 * chunk, 10_000]
+    }
+
+    /// Returns the smallest input piece a body of `body_len` is split into.
+    ///
+    /// Seven-byte pieces are the sharpest test of chunk-boundary handling and are
+    /// affordable only for a small body. A large chunk size gets that coverage
+    /// from the 4096-byte entry in `LENGTH_TEST_CHUNK_SIZES` instead.
+    fn finest_piece(body_len: usize) -> usize {
+        if body_len <= 100_000 { 7 } else { 4096 }
+    }
+
+    /// Splits `body` into `piece`-sized stream items, the input shape the
+    /// rechunker has to normalize before the encoder sees it.
+    fn segmented(body: &[u8], piece: usize) -> Vec<Result<Bytes, std::io::Error>> {
+        body.chunks(piece)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect()
+    }
+
     /// The encoder declares `Content-Length` up front from
     /// `calculate_encoded_length`, so the stream it then produces must be exactly
     /// that long. A rechunker that emitted different boundaries would desynchronize
     /// the two and every upload would fail on the wire, not in these tests.
     #[tokio::test]
     async fn encoded_stream_length_matches_the_declared_content_length() {
-        const CHUNK: usize = 4096;
-        // Bodies that divide evenly, leave a remainder, fall short of one chunk,
-        // and land exactly on a boundary.
-        for body_len in [
-            0usize,
-            1,
-            100,
-            CHUNK - 1,
-            CHUNK,
-            CHUNK + 1,
-            3 * CHUNK,
-            10_000,
-        ] {
-            // The same body delivered whole, and split into pieces that straddle
-            // chunk boundaries, must encode to the same length either way.
-            for piece in [body_len.max(1), 1000, 7] {
-                let body = vec![0xA5u8; body_len];
-                let segments: Vec<Result<Bytes, std::io::Error>> = body
-                    .chunks(piece)
-                    .map(|c| Ok(Bytes::copy_from_slice(c)))
-                    .collect();
-                let stream = futures_util::stream::iter(segments);
-                let rechunked = RechunkingStream::new(stream, CHUNK);
-                let mut encoder = AwsChunkedEncoder::new(rechunked, ChecksumAlgorithm::CRC32C);
+        for chunk in LENGTH_TEST_CHUNK_SIZES {
+            for body_len in length_test_bodies(chunk) {
+                // The same body delivered whole, and split into pieces that straddle
+                // chunk boundaries, must encode to the same length either way.
+                for piece in [body_len.max(1), 1000, finest_piece(body_len)] {
+                    let body = vec![0xA5u8; body_len];
+                    let stream = futures_util::stream::iter(segmented(&body, piece));
+                    let rechunked = RechunkingStream::new(stream, chunk);
+                    let mut encoder = AwsChunkedEncoder::new(rechunked, ChecksumAlgorithm::CRC32C);
 
-                let mut encoded = 0u64;
-                while let Some(piece) = encoder.next().await {
-                    encoded += piece.unwrap().len() as u64;
+                    let mut encoded = 0u64;
+                    while let Some(piece) = encoder.next().await {
+                        encoded += piece.unwrap().len() as u64;
+                    }
+
+                    let declared =
+                        calculate_encoded_length(body_len as u64, chunk, ChecksumAlgorithm::CRC32C);
+                    assert_eq!(
+                        encoded, declared,
+                        "chunk {chunk}, body {body_len} in {piece}-byte pieces"
+                    );
                 }
+            }
+        }
+    }
 
-                let declared =
-                    calculate_encoded_length(body_len as u64, CHUNK, ChecksumAlgorithm::CRC32C);
-                assert_eq!(
-                    encoded, declared,
-                    "body {body_len} in {piece}-byte pieces: encoded {encoded}, declared {declared}"
-                );
+    /// The signed encoder carries the same obligation as the unsigned one, over a
+    /// frame that also holds a per-chunk signature and a signed trailer.
+    #[tokio::test]
+    async fn signed_encoded_stream_length_matches_the_declared_content_length() {
+        for chunk in LENGTH_TEST_CHUNK_SIZES {
+            for body_len in length_test_bodies(chunk) {
+                for piece in [body_len.max(1), 1000, finest_piece(body_len)] {
+                    let body = vec![0xA5u8; body_len];
+                    let stream = futures_util::stream::iter(segmented(&body, piece));
+                    let rechunked = RechunkingStream::new(stream, chunk);
+                    let mut encoder = SignedAwsChunkedEncoder::new(
+                        rechunked,
+                        ChecksumAlgorithm::CRC32C,
+                        test_signing_context(),
+                    );
+
+                    let mut encoded = 0u64;
+                    while let Some(piece) = encoder.next().await {
+                        encoded += piece.unwrap().len() as u64;
+                    }
+
+                    let declared = calculate_signed_encoded_length(
+                        body_len as u64,
+                        chunk,
+                        ChecksumAlgorithm::CRC32C,
+                    );
+                    assert_eq!(
+                        encoded, declared,
+                        "chunk {chunk}, body {body_len} in {piece}-byte pieces"
+                    );
+                }
             }
         }
     }

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use crate::s3::segmented_bytes::SegmentedBytes;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream::{self, Stream, StreamExt};
 use std::path::PathBuf;
 use std::{path::Path, pin::Pin};
@@ -25,6 +25,31 @@ use uuid::Uuid;
 use quickcheck::Arbitrary;
 
 type IoResult<T> = core::result::Result<T, std::io::Error>;
+
+/// Largest read issued when uploading a file, and so the largest piece the
+/// upload stream yields.
+///
+/// A piece at least as large as the aws-chunked chunk size lets
+/// [`RechunkingStream`](crate::s3::aws_chunked::RechunkingStream) slice whole
+/// chunks out of it by reference instead of copying them into an accumulator.
+/// Each read is one dispatch to the blocking pool, so the size also fixes how
+/// many of those a file upload costs.
+const MAX_FILE_READ_SIZE: u64 = 1024 * 1024;
+
+/// Smallest read issued when uploading a file.
+///
+/// A file is read with a buffer no larger than the file itself, so uploading
+/// many small files does not hold a megabyte per file. The floor keeps the read
+/// size sane for a file that grows past the size its metadata reported.
+const MIN_FILE_READ_SIZE: u64 = 16 * 1024;
+
+/// Write buffer used when saving downloaded content to a file.
+///
+/// A download stream yields whatever pieces the HTTP layer produced, often far
+/// smaller than a disk write should be. Buffering coalesces them. A piece at
+/// least this large bypasses the buffer and is written straight through, so
+/// large pieces are not copied.
+const FILE_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 
 // region: Size
 
@@ -163,16 +188,18 @@ impl ObjectContent {
                 let mut file = tokio::fs::File::open(&path).await?;
                 let metadata = file.metadata().await?;
                 let size = metadata.len();
+                let read_size = size.clamp(MIN_FILE_READ_SIZE, MAX_FILE_READ_SIZE) as usize;
 
-                // Define a stream that reads the file in chunks
+                // Each read fills spare capacity that no `Bytes` refers to yet, and
+                // `split` hands that filled part over without copying it.
                 let stream = async_stream::try_stream! {
-                    let mut buf = vec![0u8; 8192];
+                    let mut buf = BytesMut::with_capacity(read_size);
                     loop {
-                        let n = file.read(&mut buf).await?;
-                        if n == 0 {
+                        buf.reserve(read_size);
+                        if file.read_buf(&mut buf).await? == 0 {
                             break;
                         }
-                        yield Bytes::copy_from_slice(&buf[..n]);
+                        yield buf.split().freeze();
                     }
                 };
 
@@ -233,12 +260,15 @@ impl ObjectContent {
         let tmp_file_path = parent_dir.join(tmp_file_name);
 
         let mut total_bytes_written = 0;
-        let mut fp = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true) // Ensures that the file will be created if it does not already exist
-            .truncate(true) // Clears the contents (truncates the file size to 0) before writing
-            .open(&tmp_file_path)
-            .await?;
+        let mut fp = tokio::io::BufWriter::with_capacity(
+            FILE_WRITE_BUFFER_SIZE,
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true) // Ensures that the file will be created if it does not already exist
+                .truncate(true) // Clears the contents (truncates the file size to 0) before writing
+                .open(&tmp_file_path)
+                .await?,
+        );
         let (mut r, _) = self.to_stream().await?;
         while let Some(bytes) = r.next().await {
             let bytes = bytes?;
@@ -340,6 +370,92 @@ impl ContentStream {
 }
 
 #[cfg(test)]
+mod file_upload_stream_tests {
+    use super::*;
+    use crate::s3::aws_chunked::default_chunk_size;
+
+    fn temp_path(suffix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("minio-rs-{}-{suffix}", Uuid::new_v4()))
+    }
+
+    /// Writes `content` to a temporary file and returns the pieces the upload
+    /// stream yields for it, together with the size it reports.
+    async fn upload_pieces(content: &[u8]) -> (Vec<Bytes>, Size) {
+        let path = temp_path("upload.bin");
+        tokio::fs::write(&path, content).await.unwrap();
+
+        let (mut stream, size) = ObjectContent::from(path.as_path())
+            .to_stream()
+            .await
+            .unwrap();
+        let mut pieces = Vec::new();
+        while let Some(piece) = stream.next().await {
+            pieces.push(piece.unwrap());
+        }
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        (pieces, size)
+    }
+
+    #[tokio::test]
+    async fn yields_the_file_contents_in_order() {
+        for len in [
+            0,
+            1,
+            MIN_FILE_READ_SIZE as usize - 1,
+            MAX_FILE_READ_SIZE as usize,
+            MAX_FILE_READ_SIZE as usize + 12_345,
+        ] {
+            let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let (pieces, size) = upload_pieces(&content).await;
+
+            assert_eq!(size, Size::Known(len as u64), "size for {len} bytes");
+            assert!(
+                pieces.iter().all(|p| !p.is_empty()),
+                "an empty piece stalls the rechunker's progress"
+            );
+            let joined: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
+            assert_eq!(joined, content, "contents for {len} bytes");
+        }
+    }
+
+    /// A piece shorter than the aws-chunked chunk size forces
+    /// `RechunkingStream` to copy it into its accumulator, so every piece but
+    /// the last must cover a whole chunk.
+    #[tokio::test]
+    async fn pieces_of_a_large_file_cover_whole_chunks() {
+        let len = 4 * MAX_FILE_READ_SIZE as usize + 1;
+        let content = vec![7u8; len];
+
+        let (pieces, _) = upload_pieces(&content).await;
+
+        assert!(
+            pieces.len() > 1,
+            "expected more than one piece for {len} bytes"
+        );
+        for (i, piece) in pieces[..pieces.len() - 1].iter().enumerate() {
+            assert!(
+                piece.len() >= default_chunk_size(),
+                "piece {i} of {} bytes is shorter than a chunk",
+                piece.len()
+            );
+        }
+    }
+
+    /// A small file must not hold a full read buffer for the whole upload, so it
+    /// is read in one piece sized to the file.
+    #[tokio::test]
+    async fn a_small_file_is_read_in_one_piece() {
+        let content = vec![3u8; 1024];
+
+        let (pieces, _) = upload_pieces(&content).await;
+
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].len(), 1024);
+    }
+}
+
+#[cfg(test)]
 mod to_file_tests {
     use super::*;
 
@@ -393,6 +509,29 @@ mod to_file_tests {
 
         assert_eq!(written, 3);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
+        tokio::fs::remove_file(&path).await.unwrap();
+    }
+
+    /// The write buffer must not drop or reorder anything, so content larger
+    /// than the buffer, delivered in pieces smaller than it, must land intact.
+    #[tokio::test]
+    async fn writes_content_larger_than_the_write_buffer() {
+        let path = temp_path("large.bin");
+        let piece_len = 4096;
+        let piece_count = 2 * FILE_WRITE_BUFFER_SIZE / piece_len + 3;
+        let pieces: Vec<Bytes> = (0..piece_count)
+            .map(|i| Bytes::from(vec![(i % 251) as u8; piece_len]))
+            .collect();
+        let expected: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
+        let content = ObjectContent::new_from_stream(
+            stream::iter(pieces.into_iter().map(Ok)),
+            expected.len() as u64,
+        );
+
+        let written = content.to_file(&path).await.unwrap();
+
+        assert_eq!(written, expected.len() as u64);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), expected);
         tokio::fs::remove_file(&path).await.unwrap();
     }
 
